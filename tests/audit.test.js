@@ -66,7 +66,7 @@ test("CLI text and JSON modes agree on fixture finding count", async () => {
   const textRun = await execFileAsync(process.execPath, ["dist/cli.js", "audit", "--path", fixtureDisplayPath]);
   const jsonRun = await execFileAsync(process.execPath, ["dist/cli.js", "audit", "--path", fixtureDisplayPath, "--json"]);
   const json = JSON.parse(jsonRun.stdout);
-  const textCount = Number(textRun.stdout.match(/^Findings: (\d+)$/m)?.[1]);
+  const textCount = Number(textRun.stdout.match(/^- Findings: (\d+)$/m)?.[1]);
 
   assert.equal(textCount, json.findings.length);
 });
@@ -76,7 +76,7 @@ test("fixture CLI output uses stable relative report paths", async () => {
   const jsonRun = await execFileAsync(process.execPath, ["dist/cli.js", "audit", "--path", fixtureDisplayPath, "--json"]);
   const json = JSON.parse(jsonRun.stdout);
 
-  assert.match(textRun.stdout, /^Path: tests\/fixtures\/sample-repo$/m);
+  assert.match(textRun.stdout, /^- Path: tests\/fixtures\/sample-repo$/m);
   assert.equal(json.path, fixtureDisplayPath);
 });
 
