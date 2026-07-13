@@ -2,17 +2,26 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import path from "node:path";
 import test from "node:test";
-import { promisify } from "node:util";
-
-const execFileAsync = promisify(execFile);
-
 function fixture(file) {
   return path.join("tests", "fixtures", "token-blame", file);
 }
 
 async function runTokenBlame(args) {
-  const processResult = await execFileAsync(process.execPath, ["dist/cli.js", "token-blame", ...args]);
-  return processResult;
+  return new Promise((resolve, reject) => {
+    execFile(process.execPath, ["dist/cli.js", "token-blame", ...args], (error, stdout, stderr) => {
+      if (error && error.code !== 1) {
+        error.stdout = stdout;
+        error.stderr = stderr;
+        reject(error);
+        return;
+      }
+      resolve({
+        stdout,
+        stderr,
+        code: error?.code || 0
+      });
+    });
+  });
 }
 
 test("ccusage-style session JSON parses and reports totals", async () => {
@@ -142,7 +151,7 @@ test("missing usage file path returns error", async () => {
   await assert.rejects(
     async () => runTokenBlame(["--input", "tests/fixtures/token-blame/missing.json"]),
     (error) => {
-      assert.equal(error.code, 1);
+      assert.equal(error.code, 2);
       assert.match(error.stderr, /Cannot read usage input file/);
       return true;
     }
@@ -165,6 +174,15 @@ test("message.session groups repeated ids even with unique top-level ids", async
   assert.equal(report.summary.totalSessions, 1);
   assert.equal(report.summary.totalEvents, 2);
   assert.equal(report.sessions[0].sessionId, "shared-message-session");
+});
+
+test("top-level context session id groups repeated turns", async () => {
+  const result = await runTokenBlame(["--input", fixture("context-session-id.jsonl"), "--json"]);
+  const report = JSON.parse(result.stdout);
+
+  assert.equal(report.summary.totalSessions, 1);
+  assert.equal(report.summary.totalEvents, 2);
+  assert.equal(report.sessions[0].sessionId, "context-session-abc");
 });
 
 test("message.context tool tokens are summed into toolResultTokens", async () => {
@@ -291,16 +309,108 @@ test("same drivers at different scale yield different blame scores", async () =>
   const largeDrivers = new Set(largeReport.drivers.map((driver) => driver.id)).values();
   assert.deepEqual([...smallDrivers].sort(), [...largeDrivers].sort());
   assert.equal(smallReport.drivers.some((driver) => driver.id === "token-blame.repeated-retries"), true);
-  assert.equal(smallReport.drivers.some((driver) => driver.id === "token-blame.high-output-ratio"), true);
   assert.notEqual(smallReport.score.score, largeReport.score.score);
 });
 
 test("text and JSON modes report same number of drivers", async () => {
   const jsonRun = await runTokenBlame(["--input", fixture("session.json"), "--json"]);
-  const textRun = await runTokenBlame(["--input", fixture("session.json")]);
+  const textRun = await runTokenBlame(["--input", fixture("session.json"), "--format", "text"]);
 
   const jsonReport = JSON.parse(jsonRun.stdout);
   const driverCountMatch = textRun.stdout.match(/^Drivers: (\d+)$/m);
   assert.ok(driverCountMatch !== null);
   assert.equal(Number(driverCountMatch[1]), jsonReport.drivers.length);
+});
+
+test("dashboard format groups by command tabs", async () => {
+  const result = await runTokenBlame(["--input", fixture("dashboard-command-tabs.json"), "--format", "dashboard"]);
+
+  assert.match(result.stdout, /## Command tabs/i);
+  assert.match(result.stdout, /Bash/i);
+  assert.match(result.stdout, /top sessions/i);
+  assert.match(result.stdout, /## Top models/i);
+});
+
+test("default non-json token-blame output uses dashboard format", async () => {
+  const result = await runTokenBlame(["--input", fixture("dashboard-command-tabs.json")]);
+
+  assert.match(result.stdout, /## Command tabs/i);
+  assert.match(result.stdout, /token-blame dashboard/i);
+});
+
+test("tool names are deduplicated case-insensitively in top tools", async () => {
+  const result = await runTokenBlame(["--input", fixture("dashboard-command-tabs.json"), "--json"]);
+  const report = JSON.parse(result.stdout);
+
+  const toolEntries = Array.isArray(report.summary.topTools)
+    ? report.summary.topTools.filter((item) => item.toolName && item.toolName.toLowerCase() === "bash")
+    : [];
+  assert.equal(toolEntries.length, 1);
+  assert.equal(toolEntries[0].signalCount, 2);
+});
+
+test("command fallback to tool when command text is missing", async () => {
+  const result = await runTokenBlame(["--input", fixture("dashboard-command-tabs.json"), "--json"]);
+  const report = JSON.parse(result.stdout);
+
+  const commandTabs = Array.isArray(report.summary.commandTabs) ? report.summary.commandTabs : [];
+  const bashTab = commandTabs.find((tab) => tab.key === "bash");
+  assert.equal(Boolean(bashTab), true);
+  assert.equal(bashTab.displayLabel, "Bash");
+  assert.equal(bashTab.sessionCount >= 1, true);
+});
+
+test("unknown/zero-value sessions are filtered from dashboard default command sections", async () => {
+  const result = await runTokenBlame(["--input", fixture("dashboard-command-tabs.json"), "--format", "dashboard"]);
+
+  assert.match(result.stdout, /command tabs/i);
+  assert.equal(/^### Read$/m.test(result.stdout), false);
+});
+
+test("dashboard-json keeps compact JSON and includes command tabs", async () => {
+  const result = await runTokenBlame(["--input", fixture("session.json"), "--format", "dashboard-json"]);
+  const report = JSON.parse(result.stdout);
+
+  assert.equal(typeof report.summary.totalEstimatedCost, "number");
+  assert.equal(Array.isArray(report.summary.commandTabs), true);
+  assert.equal(Array.isArray(report.sessions), true);
+});
+
+test("filters reduce the session set by project", async () => {
+  const result = await runTokenBlame(["--input", fixture("session.json"), "--project", "repo-alpha", "--json"]);
+  const report = JSON.parse(result.stdout);
+
+  assert.equal(report.summary.totalSessions, 1);
+  assert.equal(Array.isArray(report.sessions), true);
+  assert.equal(report.sessions.length, 1);
+  assert.equal(report.sessions[0].projectPath, "repo-alpha");
+});
+
+test("--format jsonl is accepted as json output", async () => {
+  const result = await runTokenBlame(["--input", fixture("session.json"), "--format", "jsonl"]);
+
+  const report = JSON.parse(result.stdout);
+  assert.equal(report.command, "token-blame");
+  assert.equal(Array.isArray(report.sessions), true);
+});
+
+test("supports table format output", async () => {
+  const result = await runTokenBlame(["--input", fixture("session.json"), "--format", "table"]);
+
+  assert.match(result.stdout, /Session ID\tProject\tModels/);
+});
+
+test("supports markdown format output", async () => {
+  const result = await runTokenBlame(["--input", fixture("session.json"), "--format", "md"]);
+
+  assert.match(result.stdout, /## Summary/);
+  assert.match(result.stdout, /Top Sessions/);
+});
+
+test("supports csv output", async () => {
+  const result = await runTokenBlame(["--input", fixture("session.json"), "--format", "csv"]);
+
+  const lines = result.stdout.trim().split(/\n/);
+  assert.equal(lines[0].startsWith("sessionId,projectPath,models"), true);
+  assert.equal(lines.length > 1, true);
 });

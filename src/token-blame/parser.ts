@@ -457,21 +457,8 @@ export function normalizeUsageEvent(event, context = {}) {
     });
   }
 
-  const commandText = getFirstString(event, [
-    ["message", "command"],
-    ["message", "userPrompt"],
-    ["message", "prompt"],
-    ["message", "input"],
-    ["message", "content"],
-    ["message", "text"],
-    ["command"],
-    ["userPrompt"],
-    ["prompt"],
-    ["input"],
-    ["content"],
-    ["message"],
-    ["text"]
-  ]);
+  const commandText = extractExplicitCommandText(event);
+  const promptText = extractPromptLikeText(event);
   const extractedToolName = getFirstString(event, [["tool"], ["toolName"], ["tool_name"], ["toolCall"], ["toolCallName"], ["tool_call"]])
     || extractToolNameFromMessage(event)
     || getFirstString(event, [["message", "tool"], ["message", "toolName"], ["message", "tool_name"], ["message", "toolCall"], ["message", "tool_call"], ["message", "toolCallName"]]);
@@ -479,13 +466,9 @@ export function normalizeUsageEvent(event, context = {}) {
     || extractedToolName;
   const toolName = extractedToolName;
   const toolCallSignature = normalizeSignature(extractedToolCallSignature || "");
-  const commandSignature = normalizeSignature(commandText || "");
-  const isCommandLike = Boolean(
-    commandText &&
-      /(^|[\s,:;])(?:npm|pnpm|yarn|bun|git|curl|ls|find|cat|node|python|go|pytest|npm\s+run|npx|aws)\b/.test(
-        commandText.toLowerCase()
-      )
-  );
+  const isCommandLike = looksLikeShellCommand(commandText);
+  const rawCommandSignature = normalizeSignature(commandText || "");
+  const commandSignature = isCommandLike ? rawCommandSignature : null;
 
   const raw = {
     command: commandSignature ? commandSignature.slice(0, 120) : null,
@@ -493,6 +476,7 @@ export function normalizeUsageEvent(event, context = {}) {
     commandLike: isCommandLike,
     commandSignature,
     toolCallSignature,
+    promptRedacted: Boolean(promptText),
     hasCommandText: Boolean(commandText && commandText.trim().length > 0),
     hasToolResultTokens: toolResultTokens > 0
   };
@@ -513,6 +497,66 @@ export function normalizeUsageEvent(event, context = {}) {
     toolResultTokens,
     modelBreakdowns
   };
+}
+
+function extractExplicitCommandText(event) {
+  return getFirstString(event, [
+    ["message", "command"],
+    ["message", "cmd"],
+    ["message", "commandText"],
+    ["message", "command_text"],
+    ["message", "shellCommand"],
+    ["message", "shell_command"],
+    ["message", "tool", "command"],
+    ["message", "tool", "cmd"],
+    ["message", "toolCall", "command"],
+    ["message", "toolCall", "cmd"],
+    ["message", "tool_call", "command"],
+    ["message", "tool_call", "cmd"],
+    ["command"],
+    ["cmd"],
+    ["commandText"],
+    ["command_text"],
+    ["shellCommand"],
+    ["shell_command"],
+    ["tool", "command"],
+    ["tool", "cmd"],
+    ["toolCall", "command"],
+    ["toolCall", "cmd"],
+    ["tool_call", "command"],
+    ["tool_call", "cmd"],
+    ["arguments", "command"],
+    ["arguments", "cmd"],
+    ["args", "command"],
+    ["args", "cmd"],
+    ["input", "command"],
+    ["input", "cmd"]
+  ]);
+}
+
+function extractPromptLikeText(event) {
+  return getFirstString(event, [
+    ["message", "userPrompt"],
+    ["message", "prompt"],
+    ["message", "input"],
+    ["message", "content"],
+    ["message", "text"],
+    ["userPrompt"],
+    ["prompt"],
+    ["input"],
+    ["content"],
+    ["message"],
+    ["text"]
+  ]);
+}
+
+function looksLikeShellCommand(value) {
+  return Boolean(
+    value &&
+      /\b(?:npm|pnpm|yarn|bun|git|curl|ls|find|cat|node|python|python3|go|pytest|npx|aws|rg|grep|sed|awk|make|docker|kubectl|cargo|mvn|gradle|ruby|bundle|deno|uv|pip)\b/.test(
+        String(value).toLowerCase()
+      )
+  );
 }
 
 function extractDurationMs(event) {
@@ -657,7 +701,7 @@ function deriveProjectPathFromSource(source) {
 
   const afterProjects = parts.slice(projectsIndex + 1, parts.length - 1);
   if (afterProjects.length === 0) {
-    return undefined;
+    return path.parse(source).name;
   }
 
   if (afterProjects.length === 1) {

@@ -1,3 +1,5 @@
+import { estimateTokenCost } from "../core/pricing.js";
+
 const LONG_SESSION_DURATION_MS = 120 * 60 * 1000;
 const SHORT_SESSION_DURATION_MS = 10 * 60 * 1000;
 const FRAGMENTED_WINDOW_MS = 90 * 60 * 1000;
@@ -41,12 +43,16 @@ const DRIVER_ORDER = [
 
 export function analyzeTokenUsage(parsed, options = {}) {
   const includeCost = options.noCost !== true;
-  const { sessions, attributionCounts } = summarizeEventsToSessions(parsed.sessions || [], { includeCost });
-  const summary = buildSummary(parsed.sessions || [], sessions, { includeCost });
+  const { sessions: aggregatedSessions } = summarizeEventsToSessions(parsed.sessions || [], { includeCost, config: options.config });
+  const filters = options.filters || {};
+  const sessions = applySessionFilters(aggregatedSessions, filters);
+  const filteredSessionIds = new Set(sessions.map((session) => session.sessionId));
+  const filteredEvents = (parsed.sessions || []).filter((event) => filteredSessionIds.has(event.sessionId));
+  const summary = buildSummary(filteredEvents, sessions, { includeCost, config: options.config });
   const healthySignals = detectHealthyCacheSignals(sessions);
-  const drivers = [
+  const rawDrivers = [
     ...detectLongSessions(sessions),
-    ...detectRepeatedRetries(parsed.sessions || []),
+    ...detectRepeatedRetries(filteredEvents),
     ...detectExpensiveModelChoice(sessions),
     ...detectHighOutputRatio(sessions),
     ...detectCacheMiss(sessions),
@@ -57,17 +63,82 @@ export function analyzeTokenUsage(parsed, options = {}) {
     ...detectShortFragmentedSessions(sessions)
   ];
 
+  const minScore = Number.isFinite(options.minScore) ? clamp(options.minScore, 0, 100) : undefined;
+  const drivers = minScore === undefined ? rawDrivers : rawDrivers.filter((driver) => driver.scoreContribution >= minScore);
+
+  const attributionCounts = {
+    project: sessions.filter((session) => session.projectPath === "unknown-project").length,
+    model: sessions.filter((session) => session.modelList.length === 1 && session.modelList[0] === "unknown-model").length
+  };
+
   return {
     sessions,
     summary,
     drivers,
+    driversBySession: mapDriversBySession(drivers),
     healthySignals,
-    attributionCounts
+    attributionCounts,
+    pricingWarnings: collectPricingWarnings(sessions, summary)
   };
+}
+
+function applySessionFilters(sessions, filters = {}) {
+  const projectFilters = normalizeFilterValues(filters.project);
+  const modelFilters = normalizeFilterValues(filters.model);
+  const since = Number.isFinite(filters.since) ? filters.since : undefined;
+  const until = Number.isFinite(filters.until) ? filters.until : undefined;
+
+  if (!projectFilters.length && !modelFilters.length && since === undefined && until === undefined) {
+    return sessions;
+  }
+
+  return sessions.filter((session) => {
+    if (projectFilters.length > 0 && !matchesFilter(session.projectPath, projectFilters)) {
+      return false;
+    }
+
+    if (modelFilters.length > 0 && !session.modelList.some((model) => matchesFilter(model, modelFilters))) {
+      return false;
+    }
+
+    const anchorTime = session.startTimeMs ?? session.endTimeMs;
+    if (Number.isFinite(anchorTime)) {
+      if (since !== undefined && anchorTime < since) {
+        return false;
+      }
+
+      if (until !== undefined && anchorTime > until) {
+        return false;
+      }
+    }
+
+    return true;
+  });
+}
+
+function normalizeFilterValues(value) {
+  if (!value) {
+    return [];
+  }
+
+  const values = Array.isArray(value) ? value : [value];
+  return values
+    .flatMap((item) => String(item).split(",").map((part) => part.trim()).filter(Boolean))
+    .map((item) => item.toLowerCase());
+}
+
+function matchesFilter(value, patterns) {
+  if (!value || !Array.isArray(patterns) || patterns.length === 0) {
+    return false;
+  }
+
+  const valueLower = String(value).toLowerCase();
+  return patterns.some((pattern) => valueLower === pattern || valueLower.includes(pattern));
 }
 
 function summarizeEventsToSessions(events, options = {}) {
   const includeCost = options.includeCost !== false;
+  const config = options.config || {};
   const attributionCounts = {
     project: 0,
     model: 0
@@ -97,6 +168,7 @@ function summarizeEventsToSessions(events, options = {}) {
       commandSignatures: [],
       toolResultTokens: 0,
       toolLoopSignals: {},
+      toolLoopDisplayNames: {},
       estimatedCost: undefined,
       estimatedCostWithoutCache: undefined,
       estimatedCacheSavings: undefined,
@@ -144,11 +216,24 @@ function summarizeEventsToSessions(events, options = {}) {
     }
 
     session.commandSignatures.push(event.raw?.commandSignature);
+    const eventToolSignals = new Map();
     if (event.raw?.tool) {
-      session.toolLoopSignals[event.raw.tool] = (session.toolLoopSignals[event.raw.tool] || 0) + 1;
+      const normalizedTool = normalizeToolSignal(event.raw.tool);
+      if (normalizedTool) {
+        eventToolSignals.set(normalizedTool, event.raw.tool);
+      }
     }
     if (event.raw?.toolCallSignature) {
-      session.toolLoopSignals[event.raw.toolCallSignature] = (session.toolLoopSignals[event.raw.toolCallSignature] || 0) + 1;
+      const normalizedTool = normalizeToolSignal(event.raw.toolCallSignature);
+      if (normalizedTool) {
+        eventToolSignals.set(normalizedTool, event.raw.toolCallSignature);
+      }
+    }
+    for (const [normalizedTool, displayName] of eventToolSignals.entries()) {
+      session.toolLoopSignals[normalizedTool] = (session.toolLoopSignals[normalizedTool] || 0) + 1;
+      if (!session.toolLoopDisplayNames[normalizedTool]) {
+        session.toolLoopDisplayNames[normalizedTool] = formatToolDisplayName(displayName, normalizedTool);
+      }
     }
 
     const eventStart = event.startTimeMs ?? event.endTimeMs;
@@ -185,11 +270,13 @@ function summarizeEventsToSessions(events, options = {}) {
       }
     }
     if (includeCost) {
-      const costs = estimateSessionCost(session);
+      const costs = estimateSessionCost(session, config);
       session.estimatedCost = costs.estimatedCost;
       session.estimatedCostWithoutCache = costs.estimatedCostWithoutCache;
       session.estimatedCacheSavings = costs.estimatedCacheSavings;
       session.estimatedCacheSavingsRatio = costs.estimatedCacheSavingsRatio;
+      session.costConfidence = costs.sourceConfidence;
+      session.pricingWarnings = costs.warnings;
     }
 
     session.modelList = [...new Set(session.modelList)].sort();
@@ -219,10 +306,12 @@ function summarizeEventsToSessions(events, options = {}) {
 
 function buildSummary(rawEvents, sessions, options = {}) {
   const includeCost = options.includeCost !== false;
+  const config = options.config || {};
   const byProject = new Map();
   const byModel = new Map();
   const byTool = new Map();
   const byCommandCategory = new Map();
+  const byCommandTab = new Map();
 
   for (const session of sessions) {
     const projectBucket = byProject.get(session.projectPath) || {
@@ -274,7 +363,9 @@ function buildSummary(rawEvents, sessions, options = {}) {
         totalTokens: 0,
         estimatedCost: 0,
         estimatedCostWithoutCache: 0,
-        estimatedCacheSavings: 0
+        estimatedCacheSavings: 0,
+        costConfidence: "high",
+        pricingWarnings: []
       };
       modelBucket.sessions += 1;
       modelBucket.inputTokens += breakdown.inputTokens ?? 0;
@@ -288,11 +379,14 @@ function buildSummary(rawEvents, sessions, options = {}) {
           breakdown.inputTokens ?? 0,
           breakdown.outputTokens ?? 0,
           breakdown.cacheWriteTokens ?? 0,
-          breakdown.cacheReadTokens ?? 0
+          breakdown.cacheReadTokens ?? 0,
+          config
         );
         modelBucket.estimatedCost += cost.estimatedCost;
         modelBucket.estimatedCostWithoutCache += cost.estimatedCostWithoutCache;
         modelBucket.estimatedCacheSavings += cost.estimatedCacheSavings;
+        modelBucket.costConfidence = lowerConfidence(modelBucket.costConfidence, cost.sourceConfidence);
+        modelBucket.pricingWarnings.push(...(cost.warnings || []));
       }
       byModel.set(modelKey, modelBucket);
     }
@@ -311,7 +405,7 @@ function buildSummary(rawEvents, sessions, options = {}) {
       }
 
       const byName = byTool.get(toolName) || {
-        toolName,
+        toolName: session.toolLoopDisplayNames?.[toolName] || formatToolDisplayName(toolName),
         signalCount: 0,
         weightedTokens: 0,
         weightedCost: 0,
@@ -324,6 +418,50 @@ function buildSummary(rawEvents, sessions, options = {}) {
         byName.weightedCostWithoutCache += (session.estimatedCostWithoutCache || 0) * (count || 1);
       }
       byTool.set(toolName, byName);
+    }
+
+    const commandTab = inferSessionCommandTab(session);
+    if (commandTab) {
+      const commandName = commandTab.key;
+      const commandEntry = byCommandTab.get(commandName) || {
+        key: commandTab.key,
+        displayLabel: commandTab.displayLabel,
+        sessionCount: 0,
+        eventCount: 0,
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheWriteTokens: 0,
+        cacheReadTokens: 0,
+        totalTokens: 0,
+        estimatedCost: 0,
+        estimatedCostWithoutCache: 0,
+        estimatedCacheSavings: 0,
+        topSessions: new Map(),
+        topDrivers: []
+      };
+
+      commandEntry.sessionCount += 1;
+      commandEntry.eventCount += session.eventCount || 0;
+      commandEntry.inputTokens += session.inputTokens || 0;
+      commandEntry.outputTokens += session.outputTokens || 0;
+      commandEntry.cacheWriteTokens += session.cacheWriteTokens || 0;
+      commandEntry.cacheReadTokens += session.cacheReadTokens || 0;
+      commandEntry.totalTokens += session.totalTokens || 0;
+      commandEntry.estimatedCost += session.estimatedCost || 0;
+      commandEntry.estimatedCostWithoutCache += session.estimatedCostWithoutCache || 0;
+      commandEntry.estimatedCacheSavings += session.estimatedCacheSavings || 0;
+      commandEntry.topSessions.set(session.sessionId, {
+        sessionId: session.sessionId,
+        projectPath: session.projectPath,
+        modelList: session.modelList,
+        totalTokens: session.totalTokens || 0,
+        eventCount: session.eventCount || 0,
+        durationMs: session.durationMs,
+        estimatedCost: session.estimatedCost,
+        estimatedCostWithoutCache: session.estimatedCostWithoutCache,
+        estimatedCacheSavings: session.estimatedCacheSavings
+      });
+      byCommandTab.set(commandName, commandEntry);
     }
   }
 
@@ -344,6 +482,7 @@ function buildSummary(rawEvents, sessions, options = {}) {
 
   const modelTotals = [...byModel.values()].map((model) => ({
     ...model,
+    pricingWarnings: [...new Set(model.pricingWarnings || [])].sort(),
     estimatedCost: includeCost ? model.estimatedCost : undefined,
     estimatedCostWithoutCache: includeCost ? model.estimatedCostWithoutCache : undefined,
     estimatedCacheSavings: includeCost ? model.estimatedCacheSavings : undefined,
@@ -371,6 +510,54 @@ function buildSummary(rawEvents, sessions, options = {}) {
     .map(([category, score]) => ({ category, score }))
     .sort((left, right) => right.score - left.score);
 
+  const commandTabTotals = [...byCommandTab.values()].map((entry) => {
+    const topSessions = [...entry.topSessions.values()]
+      .sort((left, right) => {
+        const leftCost = Number.isFinite(left.estimatedCost) ? left.estimatedCost : Number.NEGATIVE_INFINITY;
+        const rightCost = Number.isFinite(right.estimatedCost) ? right.estimatedCost : Number.NEGATIVE_INFINITY;
+        if (rightCost !== leftCost) {
+          return rightCost - leftCost;
+        }
+        return (right.totalTokens || 0) - (left.totalTokens || 0);
+      })
+      .slice(0, 3)
+      .map((session) => ({
+        sessionId: session.sessionId,
+        projectPath: session.projectPath,
+        modelList: session.modelList,
+        totalTokens: session.totalTokens,
+        eventCount: session.eventCount,
+        durationMs: session.durationMs,
+        estimatedCost: session.estimatedCost,
+        estimatedCostWithoutCache: session.estimatedCostWithoutCache,
+        estimatedCacheSavings: session.estimatedCacheSavings
+      }));
+
+    return {
+      key: entry.key,
+      displayLabel: entry.displayLabel,
+      sessionCount: entry.sessionCount,
+      eventCount: entry.eventCount,
+      inputTokens: entry.inputTokens,
+      outputTokens: entry.outputTokens,
+      cacheWriteTokens: entry.cacheWriteTokens,
+      cacheReadTokens: entry.cacheReadTokens,
+      totalTokens: entry.totalTokens,
+      estimatedCost: entry.estimatedCost,
+      estimatedCostWithoutCache: entry.estimatedCostWithoutCache,
+      estimatedCacheSavings: entry.estimatedCacheSavings,
+      topSessions,
+      topDrivers: entry.topDrivers
+    };
+  }).sort((left, right) => {
+    const leftImpact = Number.isFinite(left.estimatedCost) ? left.estimatedCost : left.totalTokens;
+    const rightImpact = Number.isFinite(right.estimatedCost) ? right.estimatedCost : right.totalTokens;
+    if (rightImpact !== leftImpact) {
+      return rightImpact - leftImpact;
+    }
+    return (right.totalTokens || 0) - (left.totalTokens || 0);
+  });
+
   return {
     totalEvents: rawEvents.length,
     totalSessions: sessions.length,
@@ -387,16 +574,19 @@ function buildSummary(rawEvents, sessions, options = {}) {
       : 0,
     byProject: projectTotals.sort((left, right) => right.totalTokens - left.totalTokens),
     byModel: modelTotals.sort((left, right) => right.totalTokens - left.totalTokens),
+    commandTabs: commandTabTotals,
     topTools: toolTotals.slice(0, 8),
     topToolCategories: commandCategoryTotals.slice(0, 8),
     commandCategories: commandCategoryTotals.slice(0, 8)
   };
 }
 
-function estimateSessionCost(session) {
+function estimateSessionCost(session, config = {}) {
   let estimatedCost = 0;
   let estimatedCostWithoutCache = 0;
   let estimatedCacheSavings = 0;
+  let sourceConfidence = "high";
+  const warnings = [];
 
   if (!Array.isArray(session.modelBreakdowns) || session.modelBreakdowns.length === 0) {
     const breakdown = {
@@ -411,7 +601,8 @@ function estimateSessionCost(session) {
       breakdown.inputTokens,
       breakdown.outputTokens,
       breakdown.cacheWriteTokens,
-      breakdown.cacheReadTokens
+      breakdown.cacheReadTokens,
+      config
     );
     return {
       estimatedCost: costEstimate.estimatedCost,
@@ -419,7 +610,9 @@ function estimateSessionCost(session) {
       estimatedCacheSavings: costEstimate.estimatedCacheSavings,
       estimatedCacheSavingsRatio: costEstimate.estimatedCostWithoutCache > 0
         ? costEstimate.estimatedCacheSavings / costEstimate.estimatedCostWithoutCache
-        : 0
+        : 0,
+      sourceConfidence: costEstimate.sourceConfidence,
+      warnings: costEstimate.warnings || []
     };
   }
 
@@ -433,11 +626,14 @@ function estimateSessionCost(session) {
       inputTokens,
       outputTokens,
       cacheWriteTokens,
-      cacheReadTokens
+      cacheReadTokens,
+      config
     );
     estimatedCost += costEstimate.estimatedCost;
     estimatedCostWithoutCache += costEstimate.estimatedCostWithoutCache;
     estimatedCacheSavings += costEstimate.estimatedCacheSavings;
+    sourceConfidence = lowerConfidence(sourceConfidence, costEstimate.sourceConfidence);
+    warnings.push(...(costEstimate.warnings || []));
   }
 
   return {
@@ -446,37 +642,20 @@ function estimateSessionCost(session) {
     estimatedCacheSavings,
     estimatedCacheSavingsRatio: estimatedCostWithoutCache > 0
       ? estimatedCacheSavings / estimatedCostWithoutCache
-      : 0
+      : 0,
+    sourceConfidence,
+    warnings: [...new Set(warnings)]
   };
 }
 
-function estimateCostFromTokens(model, inputTokens, outputTokens, cacheWriteTokens, cacheReadTokens) {
-  const rate = getModelRate(model);
-  const inputCost = (inputTokens + cacheWriteTokens) * rate.input;
-  const inputCostNoCache = (inputTokens + cacheWriteTokens + cacheReadTokens) * rate.input;
-  const outputCost = outputTokens * rate.output;
-
-  return {
-    estimatedCost: roundCurrency(inputCost + outputCost),
-    estimatedCostWithoutCache: roundCurrency(inputCostNoCache + outputCost),
-    estimatedCacheSavings: roundCurrency(inputCostNoCache - inputCost),
-    model
-  };
-}
-
-function getModelRate(model) {
-  const normalized = String(model || "unknown-model").toLowerCase();
-  if (MODEL_RATES[normalized]) {
-    return MODEL_RATES[normalized];
-  }
-
-  for (const [candidate, rate] of Object.entries(MODEL_RATES)) {
-    if (normalized.startsWith(`${candidate}-`) || normalized.startsWith(`${candidate}.`) || normalized.startsWith(`${candidate}:`) || normalized.startsWith(`${candidate}@`)) {
-      return rate;
-    }
-  }
-
-  return DEFAULT_COST_RATE;
+function estimateCostFromTokens(model, inputTokens, outputTokens, cacheWriteTokens, cacheReadTokens, config = {}) {
+  return estimateTokenCost({
+    model,
+    inputTokens,
+    outputTokens,
+    cacheWriteTokens,
+    cacheReadTokens
+  }, config);
 }
 
 function inferCommandCategory(signature) {
@@ -498,6 +677,96 @@ function inferCommandCategory(signature) {
     return "shell";
   }
   return "other";
+}
+
+function normalizeToolSignal(toolName) {
+  if (!toolName || typeof toolName !== "string") {
+    return undefined;
+  }
+
+  const normalized = toolName.trim();
+  if (!normalized) {
+    return undefined;
+  }
+
+  return normalized.toLowerCase();
+}
+
+function formatToolDisplayName(toolName, fallback) {
+  const name = typeof toolName === "string" ? toolName.trim() : "";
+  if (!name) {
+    return fallback && fallback.toLowerCase() === "" ? "" : (fallback || "unknown");
+  }
+  return name
+    .trim()
+    .toLowerCase()
+    .split(" ")
+    .filter(Boolean)
+    .map((segment) => segment[0].toUpperCase() + segment.slice(1))
+    .join(" ");
+}
+
+function inferSessionCommandTab(session) {
+  const events = Array.isArray(session?.events) ? session.events : [];
+  for (const event of events) {
+    const commandTab = deriveCommandTabFromSignature(event?.signature);
+    if (commandTab) {
+      return commandTab;
+    }
+  }
+
+  for (const event of events) {
+    const toolName = event?.toolSignature || event?.tool;
+    const commandTab = deriveCommandTabFromTool(toolName);
+    if (commandTab) {
+      return commandTab;
+    }
+  }
+
+  return undefined;
+}
+
+function deriveCommandTabFromSignature(signature) {
+  if (!signature || typeof signature !== "string") {
+    return undefined;
+  }
+
+  const firstToken = signature.trim().split(/\s+/)[0];
+  if (!firstToken) {
+    return undefined;
+  }
+
+  const key = firstToken.toLowerCase();
+  return {
+    key,
+    displayLabel: toDisplayLabel(firstToken)
+  };
+}
+
+function deriveCommandTabFromTool(toolName) {
+  const key = normalizeToolSignal(toolName);
+  if (!key) {
+    return undefined;
+  }
+
+  return {
+    key,
+    displayLabel: toDisplayLabel(key)
+  };
+}
+
+function toDisplayLabel(token) {
+  const normalized = String(token || "").trim();
+  if (!normalized) {
+    return "unknown";
+  }
+
+  return normalized
+    .toLowerCase()
+    .split(/[-_\s]+/)
+    .filter(Boolean)
+    .map((segment) => segment[0].toUpperCase() + segment.slice(1))
+    .join(" ");
 }
 
 function detectLongSessions(sessions) {
@@ -582,6 +851,7 @@ function detectRepeatedRetries(events) {
     return [];
   }
 
+  const sessions = summarizeEventsForScoring(events);
   const affectedSessions = affected.map(([sessionId]) => sessionId);
   const repeatedCount = repeated.length;
   const totalGap = repeated.reduce((sum, match) => sum + Math.max(0, match.gap), 0);
@@ -594,7 +864,7 @@ function detectRepeatedRetries(events) {
     totalSessions: sessions.length,
     distanceToThreshold: distance,
     affectedTokens: affectedTokenShare,
-    totalTokens: sessions.reduce((sum, session) => sum + session.totalTokens, 0)
+    totalTokens: sessions.reduce((sum, session) => sum + (session.totalTokens || 0), 0)
   });
 
   return [
@@ -699,13 +969,15 @@ function detectHighOutputRatio(sessions) {
     const project95 = quantile(ratios, 0.95);
     for (const session of sessionsForProject) {
       const ratio = session.outputRatio;
-      if (ratio > 0 && (ratio >= project95 || ratio >= projectMedian * 3)) {
+      const absoluteHigh = ratio >= 1 && ratio >= projectMedian * 1.5;
+      const baselineHigh = ratios.length >= 3 && ratio > project95 * 1.1 && ratio >= projectMedian * 2;
+      if (ratio > 0 && (absoluteHigh || baselineHigh)) {
         affected.push(session.sessionId);
         details.push({
           sessionId: session.sessionId,
           ratio,
           outputTokens: session.outputTokens,
-          threshold: Math.max(project95, projectMedian * 3),
+          threshold: Math.max(1, project95 * 1.1, projectMedian * 2),
           projectPath
         });
       }
@@ -935,7 +1207,7 @@ function detectCostInefficiencyWithoutCache(sessions) {
     if (session.totalTokens < 2000) {
       continue;
     }
-    if (session.estimatedCacheSavingsRatio === undefined || session.estimatedCacheSavingsRatio < 0.05) {
+    if (session.estimatedCacheSavingsRatio === undefined || session.estimatedCacheSavingsRatio < 0.02) {
       continue;
     }
     affected.push(session.sessionId);
@@ -1146,7 +1418,7 @@ function detectHealthyCacheSignals(sessions) {
     }
 
     const projectMedian = quantile(ratios, 0.5);
-    const healthy = sessionsForProject.filter((session) => session.cacheReadRatio >= Math.max(0.25, projectMedian * 1.1));
+    const healthy = sessionsForProject.filter((session) => session.cacheReadRatio >= Math.max(0.25, projectMedian));
     if (healthy.length >= 2) {
       signals.push({
         id: "token-blame.cache-health.reuse",
@@ -1230,6 +1502,41 @@ function aggregateModelBreakdowns(entries) {
   return [...grouped.values()];
 }
 
+function mapDriversBySession(drivers) {
+  const result = {};
+  for (const driver of drivers || []) {
+    for (const sessionId of driver.affectedSessions || []) {
+      if (!result[sessionId]) {
+        result[sessionId] = [];
+      }
+      result[sessionId].push(driver);
+    }
+  }
+  return result;
+}
+
+function collectPricingWarnings(sessions, summary) {
+  const warnings = new Set();
+  for (const session of sessions || []) {
+    for (const warning of session.pricingWarnings || []) {
+      warnings.add(warning);
+    }
+  }
+  for (const model of summary?.byModel || []) {
+    for (const warning of model.pricingWarnings || []) {
+      warnings.add(warning);
+    }
+  }
+  return [...warnings].sort();
+}
+
+function lowerConfidence(current, candidate) {
+  const rank = { high: 3, medium: 2, low: 1 };
+  const currentRank = rank[current] || 2;
+  const candidateRank = rank[candidate] || 2;
+  return candidateRank < currentRank ? candidate : current;
+}
+
 function pickSeverity(count, base) {
   if (count >= 5) {
     return "high";
@@ -1271,10 +1578,11 @@ function scoreForDriver({
   const affected = Math.min(Math.max(affectedCount, 0), total);
   const coverage = affected / total;
   const relativeMagnitude = affectedTokens > 0 && totalTokens > 0 ? Math.min(1, affectedTokens / totalTokens) : 0;
-  const absoluteMagnitude = Math.min(Math.log10(Math.max(affectedTokens, 1)) / 4.5, 1);
-  const magnitude = Math.min(1, (0.7 * relativeMagnitude) + (0.3 * absoluteMagnitude));
+  const absoluteMagnitude = Math.min(Math.log10(Math.max(affectedTokens, 1) + 1) / 7.5, 1);
+  const datasetMagnitude = Math.min(Math.log10(Math.max(totalTokens, 1) + 1) / 7.5, 1);
+  const magnitude = Math.min(1, (0.6 * relativeMagnitude) + (0.25 * absoluteMagnitude) + (0.15 * datasetMagnitude));
   const severityBoost = clamp(1 + clamp(distanceToThreshold, 0, 2) * 0.4, 1, 2.5);
-  const tokenBoost = 1 + magnitude * 0.8;
+  const tokenBoost = 1 + magnitude * 0.95;
   return Math.round(baseScore * (0.4 + coverage) * severityBoost * tokenBoost);
 }
 
@@ -1296,6 +1604,20 @@ function uniqueSessions(events) {
     }
   }
   return ids;
+}
+
+function summarizeEventsForScoring(events) {
+  const bySession = new Map();
+  for (const event of events || []) {
+    const sessionId = event.sessionId || "unknown-session";
+    const current = bySession.get(sessionId) || {
+      sessionId,
+      totalTokens: 0
+    };
+    current.totalTokens += event.totalTokens || 0;
+    bySession.set(sessionId, current);
+  }
+  return [...bySession.values()];
 }
 
 function timeDiffMs(current, previous) {
